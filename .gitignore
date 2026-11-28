@@ -1,0 +1,18 @@
+# Client data never goes in this repo
+*.csv
+!examples/*.csv
+*.xlsx
+*.pkl
+*_graph.html
+lib/
+.serp_cache/
+eval_summary.md
+
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
