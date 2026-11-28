@@ -2,5 +2,8 @@ sentence-transformers
 pandas
 scikit-learn
 anthropic
+httpx
+python-dotenv
 pyvis
 networkx
+pytest

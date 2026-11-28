@@ -7,6 +7,7 @@ INPUT  : a CSV with columns  URL, Text  (and optional Description)
            Text = the page <title> (or content, your call)
 OUTPUT : <input>_cannibalization.csv  (one deduplicated pair per row)
 OPTIONAL: --verify  adds Claude intent classification (needs API key)
+          --serp    adds the live SERP referee (needs a SERP API key)
           --graph   writes an interactive HTML graph
 
 ----------------------------------------------------------------------
@@ -21,6 +22,15 @@ USAGE (the only commands you need to remember)
     # 3. Add the visual graph too
     python cannibalize.py input_csv.csv --verify --graph
 
+    # 4. Let live SERPs settle it (GSC export gives real queries per URL)
+    python cannibalize.py input_csv.csv --verify --serp --gsc gsc.csv --gl uk
+
+    # 5. Run the SERP layer on a pairs CSV you already have (no re-embedding)
+    python cannibalize.py --pairs input_csv_cannibalization.csv --serp --gl uk
+
+    # Check how many SERP calls a run needs before paying for it
+    python cannibalize.py --pairs old_output.csv --serp --serp-dry-run
+
     # Knobs (rarely needed):
     #   --top-n 10        more candidate matches per URL (default 5)
     #   --min-score 0.65  graph: hide weak edges (default 0.50)
@@ -32,6 +42,7 @@ INSTALL
     pip install sentence-transformers pandas scikit-learn
     # only if you use --verify :  pip install anthropic
     # only if you use --graph  :  pip install pyvis networkx
+    # only if you use --serp   :  pip install httpx
 """
 
 import argparse
@@ -293,13 +304,227 @@ def _llm_call(client, prompt):
     return []
 
 
+# ── Step 5b (optional): live SERP referee ─────────────────────────────────────
+#
+# Embeddings and the LLM disagree a lot (on one 2,072-URL site they agreed on
+# 506 of 2,921 embedding-High pairs). Neither looks at Google. This step pulls
+# the live top 10 for the query each URL targets and scores the overlap.
+# Final Risk precedence: SERP, then LLM, then embeddings.
+
+EMB_COL, LLM_COL = "Cannibalization Risk", "Verified Risk"
+FLAGGED = {"High", "Medium"}
+
+
+def _clean(v):
+    s = "" if v is None else str(v).strip()
+    return "" if s.lower() in ("", "nan", "none", "-") else s
+
+
+def _coarse(risk):
+    """Embedding labels have an extra 'Medium-Low' band; fold it into Low
+    so all three layers speak High / Medium / Low."""
+    r = _clean(risk)
+    return "Low" if r == "Medium-Low" else r
+
+
+def pair_columns(pairs):
+    """Works for both outputs: URL A / URL B (single list) and
+    '<Name> URL' pairs from cannibalize_cross.py."""
+    cols = list(pairs.columns)
+    if "URL A" in cols and "URL B" in cols:
+        url_cols = ["URL A", "URL B"]
+    else:
+        url_cols = [c for c in cols if c.endswith(" URL")][:2]
+        if len(url_cols) != 2:
+            sys.exit(f"Error: can't find the two URL columns in: {cols}")
+    topic_cols = [c.replace("URL", "Topic") for c in url_cols]
+    topic_cols = [c if c in cols else None for c in topic_cols]
+    return url_cols, topic_cols
+
+
+def load_gsc(path, exclude=None):
+    """GSC export with page + query rows (API or Looker export). Returns
+    {normalized page URL: its top non-branded query by clicks, then impressions}."""
+    from serp import normalize_url
+    g = pd.read_csv(path)
+    low = {c.lower().strip(): c for c in g.columns}
+    page = next((low[c] for c in ("page", "landing page", "url", "address") if c in low), None)
+    query = next((low[c] for c in ("query", "queries", "top queries", "keyword") if c in low), None)
+    if not page or not query:
+        sys.exit(f"Error: GSC file needs page and query columns. Found: {list(g.columns)}")
+    g = g.rename(columns={page: "page", query: "query"}).dropna(subset=["page", "query"])
+    for c in ("clicks", "impressions"):
+        src = low.get(c)
+        g[c] = pd.to_numeric(g[src], errors="coerce").fillna(0) if src else 0
+    if exclude:
+        g = g[~g["query"].str.contains(exclude, case=False, regex=True, na=False)]
+    g["key"] = g["page"].map(normalize_url)
+    g = g.sort_values(["clicks", "impressions"], ascending=False).drop_duplicates("key")
+    print(f"GSC: top query found for {len(g)} pages.")
+    return dict(zip(g["key"], g["query"].astype(str).str.strip()))
+
+
+def consensus_topics(pairs, url_cols, topic_cols):
+    """The LLM labels each pair separately, so one URL can get several
+    different 'topics' (on a 2,072-URL run, 98% of URLs got more than one,
+    4.65 on average). Take the most frequent label per URL, shortest on ties."""
+    if not all(topic_cols):
+        return {}
+    rows = []
+    for uc, tc in zip(url_cols, topic_cols):
+        sub = pairs[[uc, tc]].dropna()
+        rows += [(str(u).strip(), str(t).strip().lower()) for u, t in sub.itertuples(index=False)
+                 if _clean(t)]
+    counts = Counter(rows)
+    best = {}
+    for (u, t), n in counts.items():
+        cur = best.get(u)
+        if cur is None or (n, -len(t)) > (cur[1], -len(cur[0])):
+            best[u] = (t, n)
+    return {u: t for u, (t, _) in best.items()}
+
+
+def choose_query(url, topic, title, gsc):
+    """What does this URL actually target? Real GSC data first. The LLM
+    topic is a phrase the model wrote, so it's only the fallback."""
+    from serp import normalize_url
+    q = gsc.get(normalize_url(url)) if gsc else None
+    if q:
+        return q, "GSC"
+    if _clean(topic):
+        return _clean(topic), "LLM topic"
+    if _clean(title):
+        return _clean(title), "Title"
+    slug = str(url).rstrip("/").split("/")[-1].replace("-", " ").replace("_", " ")
+    return slug, "Slug"
+
+
+def serp_referee(pairs, titles, args):
+    import serp as S
+
+    url_cols, topic_cols = pair_columns(pairs)
+    has_llm = LLM_COL in pairs.columns
+    emb = pairs[EMB_COL].map(_coarse) if EMB_COL in pairs.columns else pd.Series([""] * len(pairs))
+    llm = pairs[LLM_COL].map(_coarse) if has_llm else pd.Series([""] * len(pairs))
+
+    if args.serp_scope == "all":
+        scope = pd.Series(True, index=pairs.index)
+    elif args.serp_scope == "disputed":
+        if not has_llm:
+            sys.exit("Error: --serp-scope disputed needs LLM verdicts (run with --verify).")
+        scope = emb != llm
+    else:  # flagged: any layer says High or Medium
+        scope = emb.isin(FLAGGED) | llm.isin(FLAGGED)
+
+    gsc = load_gsc(args.gsc, args.exclude_queries) if args.gsc else {}
+    url_topic = consensus_topics(pairs, url_cols, topic_cols)
+
+    # One query per URL, not per pair: the same page must be judged on the
+    # same SERP every time it appears.
+    url_query = {}
+    for i in pairs.index[scope]:
+        for c in url_cols:
+            u = str(pairs.loc[i, c]).strip()
+            if u not in url_query:
+                url_query[u] = choose_query(u, url_topic.get(u, ""), titles.get(u, ""), gsc)
+
+    qa, qb, sa, sb = [""] * len(pairs), [""] * len(pairs), [""] * len(pairs), [""] * len(pairs)
+    for i in pairs.index[scope]:
+        qa[i], sa[i] = url_query[str(pairs.loc[i, url_cols[0]]).strip()]
+        qb[i], sb[i] = url_query[str(pairs.loc[i, url_cols[1]]).strip()]
+
+    unique = {q.lower().strip() for q, _ in url_query.values() if q}
+    src = Counter(s for _, s in url_query.values())
+    cost = len(unique) / 1000 * S.PROVIDERS[args.provider].cost_per_1k
+    print(f"\nSERP referee: {int(scope.sum())} of {len(pairs)} pairs in scope ({args.serp_scope}).")
+    print(f"  URLs to look up: {len(url_query)}.  Query sources: "
+          + ", ".join(f"{k} {v}" for k, v in src.most_common()))
+    print(f"  Unique queries: {len(unique)}  (~${cost:.2f} on {args.provider}, cached ones are free)")
+    if src.get("GSC", 0) < sum(src.values()) / 2:
+        print("  Warning: under half the queries come from GSC. Pass --gsc for real queries.")
+    if args.serp_dry_run:
+        sys.exit(0)
+    if args.serp_max and len(unique) > args.serp_max:
+        sys.exit(f"Stopping: {len(unique)} queries exceeds --serp-max {args.serp_max}.")
+
+    client = S.SerpClient(args.provider, args.gl, args.hl, args.device)
+    results = {}
+    for n, q in enumerate(sorted(unique), 1):
+        results[q] = client.fetch(q)
+        if n % max(25, len(unique) // 10) == 0 or n == len(unique):
+            print(f"  {n}/{len(unique)} fetched ({client.calls} live, {client.cache_hits} cached)")
+
+    cols = {k: [""] * len(pairs) for k in (
+        "SERP Shared", "SERP Overlap", "SERP Verdict", "SERP Risk",
+        "A In Own SERP", "B In Own SERP", "Shared URLs")}
+    for i in pairs.index[scope]:
+        la, lb = results.get(qa[i].lower().strip()), results.get(qb[i].lower().strip())
+        if la is None or lb is None:
+            continue  # provider failed, falls back to LLM / embeddings
+        if qa[i].lower().strip() == qb[i].lower().strip():
+            shared, ratio, urls = len(la), 1.0, la  # both pages target the same query
+        else:
+            shared, ratio, urls = S.overlap(la, lb)
+        v = S.verdict(ratio, args.serp_single, args.serp_contested)
+        cols["SERP Shared"][i] = shared
+        cols["SERP Overlap"][i] = ratio
+        cols["SERP Verdict"][i] = v
+        cols["SERP Risk"][i] = S.VERDICT_RISK[v]
+        na, nb = S.normalize_url(pairs.loc[i, url_cols[0]]), S.normalize_url(pairs.loc[i, url_cols[1]])
+        cols["A In Own SERP"][i] = "Yes" if na in {S.normalize_url(u) for u in la} else "No"
+        cols["B In Own SERP"][i] = "Yes" if nb in {S.normalize_url(u) for u in lb} else "No"
+        cols["Shared URLs"][i] = " | ".join(urls)
+
+    pairs = pairs.copy()
+    pairs["Query A"], pairs["Query A Source"] = qa, sa
+    pairs["Query B"], pairs["Query B Source"] = qb, sb
+    for k, v in cols.items():
+        pairs[k] = v
+
+    finals = [S.final_risk(s, l, e) for s, l, e in zip(pairs["SERP Risk"], llm, emb)]
+    pairs["Final Risk"] = [f[0] for f in finals]
+    pairs["Decided By"] = [f[1] for f in finals]
+
+    pairs["_s"] = pairs["Final Risk"].map(RISK_ORDER).fillna(4)
+    pairs = pairs.sort_values(["_s", "Cosine Similarity"], ascending=[True, False])
+    pairs = pairs.drop(columns="_s").reset_index(drop=True)
+
+    _serp_summary(pairs, emb_col=EMB_COL, has_llm=has_llm)
+    if client.errors:
+        print(f"  {len(client.errors)} SERP calls failed, e.g. {client.errors[0][1][:120]}")
+    return pairs
+
+
+def _serp_summary(pairs, emb_col, has_llm):
+    judged = pairs[pairs["SERP Risk"] != ""]
+    if judged.empty:
+        print("  No pairs got a SERP verdict.")
+        return
+    e = judged[emb_col].map(_coarse)
+    s = judged["SERP Risk"]
+    print(f"\n  SERP verdicts on {len(judged)} pairs: "
+          + ", ".join(f"{k} {v}" for k, v in s.value_counts().items()))
+    print(f"  Embeddings agree with SERP: {(e == s).mean() * 100:.0f}%")
+    if has_llm:
+        l = judged[LLM_COL].map(_coarse)
+        print(f"  LLM agrees with SERP:        {(l == s).mean() * 100:.0f}%")
+        both = e != l
+        if both.any():
+            sub = judged[both]
+            se, sl = sub[emb_col].map(_coarse), sub[LLM_COL].map(_coarse)
+            print(f"  Where embeddings and LLM disagreed ({both.sum()} pairs): "
+                  f"SERP sided with embeddings {(se == sub['SERP Risk']).sum()}, "
+                  f"with LLM {(sl == sub['SERP Risk']).sum()}, "
+                  f"with neither {((se != sub['SERP Risk']) & (sl != sub['SERP Risk'])).sum()}")
+
 # ── Step 6 (optional): graph ───────────────────────────────────────────────────
 
 def build_graph(pairs, out_path, min_score):
     import networkx as nx
     from pyvis.network import Network
 
-    risk_col = "Verified Risk" if "Verified Risk" in pairs.columns else "Cannibalization Risk"
+    risk_col = next(c for c in ("Final Risk", "Verified Risk", "Cannibalization Risk")
+                    if c in pairs.columns)
     G = nx.Graph()
     for _, r in pairs.iterrows():
         score = float(r["Cosine Similarity"])
@@ -345,7 +570,9 @@ def build_graph(pairs, out_path, min_score):
 
 def main():
     ap = argparse.ArgumentParser(description="One-shot cannibalization detector.")
-    ap.add_argument("input_csv", help="CSV with URL, Text, optional Description")
+    ap.add_argument("input_csv", nargs="?", help="CSV with URL, Text, optional Description")
+    ap.add_argument("--pairs", default=None,
+                    help="skip embeddings: load an existing *_cannibalization.csv")
     ap.add_argument("-n", "--top-n", type=int, default=5,
                     help="candidate matches per URL (default 5)")
     ap.add_argument("--verify", action="store_true",
@@ -357,35 +584,86 @@ def main():
     ap.add_argument("--api-key", default=None,
                     help="Anthropic key (or ANTHROPIC_API_KEY env var)")
     ap.add_argument("-o", "--output", default=None)
+
+    sg = ap.add_argument_group("SERP referee")
+    sg.add_argument("--serp", action="store_true", help="score pairs on live top-10 overlap")
+    sg.add_argument("--provider", default="prismcrawl", choices=["prismcrawl", "dataforseo"])
+    sg.add_argument("--gl", default="us", help="Google country, e.g. us, uk, de (default us)")
+    sg.add_argument("--hl", default="en", help="Google language (default en)")
+    sg.add_argument("--device", default="desktop", choices=["desktop", "mobile"])
+    sg.add_argument("--gsc", default=None,
+                    help="GSC export with page + query (+ clicks, impressions)")
+    sg.add_argument("--exclude-queries", default=None,
+                    help="regex of branded queries to ignore, e.g. 'acme|acme ltd'")
+    sg.add_argument("--serp-scope", default="flagged", choices=["flagged", "disputed", "all"],
+                    help="flagged: any layer says High/Medium (default). "
+                         "disputed: embeddings and LLM disagree. all: every pair.")
+    sg.add_argument("--serp-single", type=float, default=0.7,
+                    help="overlap ratio for 'Single intent' (default 0.7)")
+    sg.add_argument("--serp-contested", type=float, default=0.4,
+                    help="overlap ratio for 'Contested' (default 0.4)")
+    sg.add_argument("--serp-max", type=int, default=None,
+                    help="refuse to run above this many unique queries")
+    sg.add_argument("--serp-dry-run", action="store_true",
+                    help="count queries and cost, then stop")
     args = ap.parse_args()
 
-    base = os.path.splitext(args.input_csv)[0]
-    out_csv = args.output or f"{base}_cannibalization.csv"
+    try:  # optional: read keys from a local .env
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
 
-    df = load_input(args.input_csv)
-    pairs = build_pairs(df, args.top_n)
+    if not args.input_csv and not args.pairs:
+        ap.error("give an input CSV, or --pairs with an existing output CSV")
 
-    if args.verify:
-        key = args.api_key or os.environ.get("ANTHROPIC_API_KEY")
-        if not key:
-            sys.exit("Error: --verify needs an API key. Set ANTHROPIC_API_KEY or pass --api-key.")
-        pairs = verify_intent(pairs, df, key)
+    titles = {}
+    if args.pairs:
+        base = os.path.splitext(args.pairs)[0]
+        out_csv = args.output or f"{base}_serp.csv"
+        pairs = load_pairs(args.pairs)
+    else:
+        base = os.path.splitext(args.input_csv)[0]
+        out_csv = args.output or f"{base}_cannibalization.csv"
+        df = load_input(args.input_csv)
+        titles = dict(zip(df["URL"].astype(str).str.strip(), df["Text"]))
+        pairs = build_pairs(df, args.top_n)
+
+        if args.verify:
+            key = args.api_key or os.environ.get("ANTHROPIC_API_KEY")
+            if not key:
+                sys.exit("Error: --verify needs an API key. Set ANTHROPIC_API_KEY or pass --api-key.")
+            pairs = verify_intent(pairs, df, key)
+
+    if args.serp:
+        pairs = serp_referee(pairs, titles, args)
 
     pairs.to_csv(out_csv, index=False)
 
-    risk_col = "Verified Risk" if "Verified Risk" in pairs.columns else "Cannibalization Risk"
+    risk_col = next(c for c in ("Final Risk", "Verified Risk", "Cannibalization Risk")
+                    if c in pairs.columns)
     counts = Counter(pairs[risk_col])
     print(f"\n{'=' * 50}")
     print(f"Done -> {out_csv}")
-    print(f"  Total pairs: {len(pairs)}")
+    print(f"  Total pairs: {len(pairs)}  ({risk_col})")
     for level in ["High", "Medium", "Medium-Low", "Low"]:
         if counts.get(level):
             print(f"  {level}: {counts[level]}")
     print('=' * 50)
 
-    if args.graph:
+    if args.graph and "URL A" in pairs.columns:
         graph_path = f"{base}_graph.html"
         build_graph(pairs, graph_path, args.min_score)
+
+
+def load_pairs(path):
+    if not os.path.exists(path):
+        sys.exit(f"Error: file not found -> {path}")
+    pairs = pd.read_csv(path)
+    if EMB_COL not in pairs.columns:
+        sys.exit(f"Error: {path} has no '{EMB_COL}' column. Is it a cannibalize.py output?")
+    print(f"Loaded {len(pairs)} existing pairs from {path}.")
+    return pairs
 
 
 if __name__ == "__main__":
